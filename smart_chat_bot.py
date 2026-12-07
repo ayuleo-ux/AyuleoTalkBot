@@ -1,4 +1,5 @@
 import os
+import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -6,35 +7,32 @@ import requests
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+BOT_USERNAME = os.environ.get("BOT_USERNAME", "AyuleoTalkBot").lstrip("@").lower()
 
 TG_URL = f"https://api.telegram.org/bot{BOT_TOKEN}"
-GEMINI_URL = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key={GEMINI_API_KEY}"
-
-SYSTEM_INSTRUCTION = (
-    "አንተ ስማርት፣ ቀለል ያልክና በግልጽ/በቀጥታ የምታወራ ረዳት ነህ። "
-    "ሁለቱንም ባህሪ አጣምር፦ በወግ ቀለል ያልክና ተግባቢ ሁን፣ በሐሳብ ደግሞ ግልጽና ቀጥተኛ ሁን (ማድበስበስ ወይም መደጋገም የለም)። "
-    "ተጠቃሚው የሚለውን አውድ በትክክል ተረድተህ በአማርኛም ሆነ በእንግሊዝኛ በተመሳሳይ ቋንቋ ተፈጥሯዊና ልዩ ምላሽ ስጥ። "
-    "በጣም አስፈላጊ፦ ሁልጊዜ አንድ ቆንጆ፣ የተሟላና ቀጥተኛ መልዕክት ብቻ ጻፍ፤ ፈጽሞ ብዙ መልዕክቶችን ወይም በርካታ አማራጮችን አታብዛ።"
+GEMINI_URL = (
+    f"https://generativelanguage.googleapis.com/v1beta/models/"
+    f"gemini-3.5-flash-lite:generateContent?key={GEMINI_API_KEY}"
 )
 
-MAIN_KEYBOARD = {
-    "keyboard": [
-        [{"text": "💬 ቀጥታ ወግ"}, {"text": "⚡ ፈጣን ሐሳብ"}],
-        [{"text": "🔄 አዲስ ንግግር"}, {"text": "ℹ️ ስለ ቦቱ"}],
-    ],
-    "resize_keyboard": True,
-}
+SYSTEM_INSTRUCTION = (
+    "አንተ ስማርት፣ ቀለል ያልክና በግልጽ/በቀጥታ የምታወራ ረዳት ነህ። ስምህ Smart ነው። "
+    "በወግ ቀለል ያልክና ተግባቢ ሁን፣ በሐሳብ ደግሞ ግልጽና ቀጥተኛ ሁን (ማድበስበስ ወይም መደጋገም የለም)። "
+    "ተጠቃሚው የሚለውን አውድ በትክክል ተረድተህ በአማርኛም ሆነ በእንግሊዝኛ በተመሳሳይ ቋንቋ ተፈጥሯዊና ልዩ ምላሽ ስጥ። "
+    "ሁልጊዜ አንድ አጭር፣ ግልጽና የተሟላ መልዕክት ብቻ ጻፍ፤ ብዙ መልዕክቶችን አታብዛ።"
+)
 
 REMOVE_KEYBOARD = {"remove_keyboard": True, "selective": False}
 
 COMMANDS = [
-    {"command": "start", "description": "ቦቱን ጀምርና ሜኑ አሳይ"},
-    {"command": "chat", "description": "ቀጥታ የ AI ወግ ጀምር"},
-    {"command": "reset", "description": "የቀድሞ ውይይት ታሪክ አጽዳ"},
-    {"command": "about", "description": "የቦቱን ባህሪና አጠቃቀም እይ"},
+    {"command": "start", "description": "ቦቱን ጀምር"},
+    {"command": "chat", "description": "ከ Smart ጋር አውራ"},
+    {"command": "reset", "description": "የውይይት ታሪክ አጽዳ"},
+    {"command": "about", "description": "ስለ Smart ባህሪ እይ"},
 ]
 
 user_histories = {}
+last_group_reply_at = {}
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -60,45 +58,95 @@ def setup_menu():
         print("Menu setup error:", e)
 
 
-def ask_gemini(user_id: int, user_text: str) -> str:
-    history = user_histories.setdefault(user_id, [])
-    history.append({"role": "user", "parts": [{"text": user_text}]})
-    history[:] = history[-10:]
-
+def call_gemini(contents, system_text=SYSTEM_INSTRUCTION, temperature=0.8):
     payload = {
-        "system_instruction": {"parts": [{"text": SYSTEM_INSTRUCTION}]},
-        "contents": history,
-        "generationConfig": {"temperature": 0.85},
+        "system_instruction": {"parts": [{"text": system_text}]},
+        "contents": contents,
+        "generationConfig": {"temperature": temperature},
     }
-
     for attempt in range(3):
         try:
             res = requests.post(GEMINI_URL, json=payload, timeout=30)
             data = res.json()
             if "candidates" in data and data["candidates"]:
-                raw_reply = data["candidates"][0]["content"]["parts"][0]["text"].strip()
-                lines = [line.strip() for line in raw_reply.splitlines() if line.strip()]
-                reply = " ".join(lines[:3]) if len(lines) > 3 else "\n".join(lines)
-                history.append({"role": "model", "parts": [{"text": reply}]})
-                return reply
+                raw = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+                lines = [line.strip() for line in raw.splitlines() if line.strip()]
+                return " ".join(lines[:4]) if len(lines) > 4 else "\n".join(lines)
 
             err_msg = str(data.get("error", {}).get("message", ""))
             if any(k in err_msg.lower() for k in ("high demand", "overloaded", "unavailable")):
                 if attempt < 2:
                     time.sleep(2 * (attempt + 1))
                     continue
-                history.pop()
-                return "አሁን ሞዴሉ ትንሽ ተጨናንቋል — ከጥቂት ሰከንዶች በኋላ ድጋሚ ሞክረው።"
-
-            history.pop()
-            return "በአሁኑ ጊዜ ምላሽ ማምጣት አልተቻለም — ትንሽ ቆይተህ ድጋሚ ላክልኝ።"
+                return None
+            return None
         except Exception:
             if attempt < 2:
                 time.sleep(2)
                 continue
-            if history and history[-1]["role"] == "user":
-                history.pop()
-            return "ኔትወርኩ ትንሽ ዘግይቷል — ድጋሚ ሞክረው።"
+            return None
+    return None
+
+
+def ask_gemini(user_id: int, user_text: str) -> str:
+    history = user_histories.setdefault(user_id, [])
+    history.append({"role": "user", "parts": [{"text": user_text}]})
+    history[:] = history[-10:]
+
+    reply = call_gemini(history, SYSTEM_INSTRUCTION, temperature=0.85)
+    if reply:
+        history.append({"role": "model", "parts": [{"text": reply}]})
+        return reply
+
+    if history and history[-1]["role"] == "user":
+        history.pop()
+    return "አሁን ትንሽ ዘግይቷል — ትንሽ ቆይተህ ድጋሚ ሞክረው።"
+
+
+def is_bot_called(msg: dict, text: str, bot_id: int | None) -> bool:
+    lower_text = text.lower()
+    if BOT_USERNAME and f"@{BOT_USERNAME}" in lower_text:
+        return True
+    if re.search(r"(^|\W)(smart|ስማርት)(\W|$)", lower_text):
+        return True
+
+    reply_to = msg.get("reply_to_message") or {}
+    reply_from = reply_to.get("from") or {}
+    if bot_id and reply_from.get("id") == bot_id:
+        return True
+    if BOT_USERNAME and (reply_from.get("username") or "").lower() == BOT_USERNAME:
+        return True
+
+    return False
+
+
+def is_channel_like_post(msg: dict, text: str) -> bool:
+    if msg.get("forward_origin") or msg.get("forward_from_chat") or msg.get("sender_chat"):
+        return True
+    if len(text) >= 160 and ("\n" in text or "http" in text.lower() or "t.me/" in text.lower()):
+        return True
+    return False
+
+
+def should_comment_on_channel_post(text: str) -> str | None:
+    judge_prompt = (
+        "ከዚህ በታች ያለው ከቻናል የመጣ ወይም ትኩረት የሚስብ ጽሑፍ ነው። "
+        "በዚህ ጽሑፍ ውስጥ በግልጽ የሚያስገርም ነገር፣ ጥልቅ ትንታኔ የሚፈልግ ሐሳብ፣ ወይም ግራ የሚያጋባ/አከራካሪ ነጥብ ካለ "
+        "አንድ አጭር፣ ብልህና ቀጥተኛ ትንታኔ ወይም ማብራሪያ ብቻ ጻፍ። "
+        "ምንም የሚያስገርም ወይም ግራ የሚያጋባ ነገር ከሌለ ወይም ተራ ፖስት ከሆነ ምንም ሳትጽፍ SKIP ብቻ በል።\n\n"
+        f"ጽሑፍ፦\n{text[:1500]}"
+    )
+    ans = call_gemini(
+        [{"role": "user", "parts": [{"text": judge_prompt}]}],
+        system_text="አንተ Smart የተባልክ አስተዋይ ረዳት ነህ። አስፈላጊ ሲሆን ብቻ አጭር ትንታኔ ትሰጣለህ፤ ካልሆነ SKIP ብቻ ትላለህ።",
+        temperature=0.4,
+    )
+    if not ans:
+        return None
+    cleaned = ans.strip()
+    if cleaned.upper().startswith("SKIP") or len(cleaned) < 4:
+        return None
+    return cleaned
 
 
 def send_reply(chat_id: int, message_id: int, text: str, is_private: bool):
@@ -106,47 +154,92 @@ def send_reply(chat_id: int, message_id: int, text: str, is_private: bool):
         "chat_id": chat_id,
         "text": text,
         "reply_to_message_id": message_id,
-        "reply_markup": MAIN_KEYBOARD if is_private else REMOVE_KEYBOARD,
     }
+    if not is_private:
+        payload["reply_markup"] = REMOVE_KEYBOARD
     requests.post(f"{TG_URL}/sendMessage", json=payload, timeout=15)
+
+
+def get_bot_id() -> int | None:
+    try:
+        r = requests.get(f"{TG_URL}/getMe", timeout=15).json()
+        if r.get("ok"):
+            return (r.get("result") or {}).get("id")
+    except Exception:
+        pass
+    return None
 
 
 def run_bot():
     setup_menu()
+    bot_id = get_bot_id()
     print("🤖 Smart Bot is running on Render...")
     offset = 0
+
     while True:
         try:
-            r = requests.get(f"{TG_URL}/getUpdates", params={"offset": offset, "timeout": 25}, timeout=35).json()
+            r = requests.get(
+                f"{TG_URL}/getUpdates",
+                params={"offset": offset, "timeout": 25},
+                timeout=35,
+            ).json()
+
             for item in r.get("result", []):
                 offset = item["update_id"] + 1
                 msg = item.get("message") or {}
-                text = (msg.get("text") or "").strip()
+                text = (msg.get("text") or msg.get("caption") or "").strip()
                 message_id = msg.get("message_id")
                 chat = msg.get("chat") or {}
                 chat_id = chat.get("id")
-                is_private = chat.get("type", "private") == "private"
-                user_id = (msg.get("from") or {}).get("id", chat_id)
+                chat_type = chat.get("type", "private")
+                is_private = chat_type == "private"
+                sender = msg.get("from") or {}
+                user_id = sender.get("id", chat_id)
+
+                if sender.get("is_bot") and not is_channel_like_post(msg, text):
+                    continue
                 if not text or not chat_id or not message_id:
                     continue
 
-                if text == "/start":
-                    send_reply(chat_id, message_id, "ሰላም! ቀጥታ ወደ ጉዳዩ እንግባ — ቀለል ያለና ግልጽ የሆነ ወግ ልናደርግ እንችላለን። በቀጥታ ጻፍልኝ።", is_private)
-                elif text in ("/reset", "🔄 አዲስ ንግግር"):
+                if is_private:
+                    if text == "/start":
+                        send_reply(chat_id, message_id, "ሰላም! እኔ Smart ነኝ — ምን ልርዳህ?", True)
+                    elif text in ("/reset", "🔄 አዲስ ንግግር"):
+                        user_histories.pop(user_id, None)
+                        send_reply(chat_id, message_id, "የቀድሞ ውይይት ተጸድቷል። አዲስ እንጀምር — ምን አለ?", True)
+                    elif text in ("/about", "ℹ️ ስለ ቦቱ"):
+                        send_reply(chat_id, message_id, "እኔ Smart ነኝ — በቀጥታ ስትፈልገኝና ጥያቄ ስትጠይቀኝ የምመልስ AI ረዳት ነኝ።", True)
+                    else:
+                        reply = ask_gemini(user_id, text)
+                        send_reply(chat_id, message_id, reply, True)
+                    continue
+
+                # በግሩፕ ውስጥ፦ ስሟ ሲጠራ፣ ሪፕላይ ሲደረግላት፣ ወይም ሰዎች ሲጠይቋት ብቻ
+                if text in ("/reset", f"/reset@{BOT_USERNAME}"):
                     user_histories.pop(user_id, None)
-                    send_reply(chat_id, message_id, "የቀድሞ የውይይት ታሪክ ተጸድቷል። አዲስ ወግ እንጀምር — ምን እያሰብክ ነው?", is_private)
-                elif text in ("/about", "ℹ️ ስለ ቦቱ"):
-                    send_reply(chat_id, message_id, "ይህ ቦት በ Gemini AI የሚሠራ ሲሆን ቀለል ያለና በግልጽ/በቀጥታ የሚያወራ ባህሪ አለው።", is_private)
-                elif text == "💬 ቀጥታ ወግ":
-                    send_reply(chat_id, message_id, "እሺ፣ በቀጥታ እናውራ። ምን ዓይነት ርዕስ ወይም ጥያቄ አለህ?", is_private)
-                elif text == "⚡ ፈጣን ሐሳብ":
-                    reply = ask_gemini(user_id, "ዛሬ ለአንድ አጭር፣ ቀጥተኛና አዲስ የወግ ወይም የፈጠራ ሐሳብ አንድ ጥሩ ነጥብ ስጠኝ።")
-                    send_reply(chat_id, message_id, reply, is_private)
-                elif text == "/chat":
-                    send_reply(chat_id, message_id, "የወግ ሞድ ተጀምሯል — በቀጥታ ጻፍልኝ።", is_private)
-                else:
+                    send_reply(chat_id, message_id, "የውይይት ታሪክህ ተጸድቷል።", False)
+                    continue
+
+                if text in ("/about", f"/about@{BOT_USERNAME}"):
+                    send_reply(chat_id, message_id, "እኔ Smart ነኝ — ስሜ ሲጠራ፣ ስጠየቅ ወይም ልዩ የቻናል ፖስት ሲመጣ ጣልቃ እገባለሁ።", False)
+                    continue
+
+                if is_bot_called(msg, text, bot_id):
                     reply = ask_gemini(user_id, text)
-                    send_reply(chat_id, message_id, reply, is_private)
+                    send_reply(chat_id, message_id, reply, False)
+                    last_group_reply_at[chat_id] = time.time()
+                    continue
+
+                # ከቻናል በሚተላለፉ ፖስቶች ላይ፦ የሚያስገርም ወይም ግራ የሚያጋባ ሲሆን ብቻ
+                if is_channel_like_post(msg, text):
+                    now = time.time()
+                    if now - last_group_reply_at.get(chat_id, 0) < 25:
+                        continue
+                    analysis = should_comment_on_channel_post(text)
+                    if analysis:
+                        send_reply(chat_id, message_id, analysis, False)
+                        last_group_reply_at[chat_id] = now
+
         except Exception as e:
             print("Error:", e)
             time.sleep(3)
