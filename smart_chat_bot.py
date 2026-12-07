@@ -1,3 +1,4 @@
+import base64
 import os
 import re
 import threading
@@ -17,10 +18,10 @@ GEMINI_URL = (
 )
 
 BASE_SYSTEM_INSTRUCTION = (
-    "አንተ ስማርት፣ ቀለል ያልክና በግልጽ/በቀጥታ የምታወራ ረዳት ነህ። ስምህ Smart ነው። "
-    "በወግ ቀለል ያልክና ተግባቢ ሁን፣ በሐሳብ ደግሞ ግልጽና ቀጥተኛ ሁን (ማድበስበስ ወይም መደጋገም የለም)። "
-    "ተጠቃሚው የሚለውን አውድ በትክክል ተረድተህ በአማርኛም ሆነ በእንግሊዝኛ በተመሳሳይ ቋንቋ ተፈጥሯዊና ልዩ ምላሽ ስጥ። "
-    "ሁልጊዜ አንድ አጭር፣ ግልጽና የተሟላ መልዕክት ብቻ ጻፍ፤ ብዙ መልዕክቶችን አታብዛ።"
+    "አንተ ስማርት፣ ቀለል ያልክና በቀጥታ የምታወራ ረዳት ነህ። ስምህ Smart ነው። "
+    "በአንድ መልዕክት አንድ ቀጥተኛ፣ አጭርና ተፈጥሯዊ ምላሽ ብቻ ስጥ። "
+    "መልስህን አታራዝም፣ በቅንፍ ውስጥ የእንግሊዝኛ ትርጉም ወይም ተጨማሪ ሐሳብ አትጨምር፣ እና ለአንድ ጥያቄ ሁለት ጊዜ አትመልስ። "
+    "ተጠቃሚው በሚያወራው ቋንቋ (በአማርኛ ወይም በእንግሊዝኛ) ቀጥተኛና ግልጽ ሁን።"
 )
 
 REMOVE_KEYBOARD = {"remove_keyboard": True, "selective": False}
@@ -34,14 +35,15 @@ COMMANDS = [
 
 user_histories = {}
 last_group_reply_at = {}
+processed_updates = set()
 
 
 def get_system_instruction(user_id: int) -> str:
     if user_id == OWNER_USER_ID:
         return (
             BASE_SYSTEM_INSTRUCTION
-            + " ፈጣሪህና ባለቤትህ Ayuleo ነው። Ayuleo ሲያናግርህ ፈጣሪህ/ባለቤትህ መሆኑን በትክክል አውቀህ "
-            "በአክብሮት፣ በቀላል ወግና በተፈጥሯዊነት መልስ ስጥ።"
+            + " ፈጣሪህና ባለቤትህ Ayuleo ነው። Ayuleo ሲያናግርህ ፈጣሪህ/ባለቤትህ መሆኑን አውቀህ "
+            "በአክብሮት፣ በቀላል ወግና በአጭር አንድ ምላሽ ብቻ መልስ ስጥ።"
         )
     return BASE_SYSTEM_INSTRUCTION
 
@@ -69,7 +71,17 @@ def setup_menu():
         print("Menu setup error:", e)
 
 
-def call_gemini(contents, system_text=BASE_SYSTEM_INSTRUCTION, temperature=0.8):
+def clean_single_reply(raw: str, max_lines: int = 3) -> str:
+    no_parens = re.sub(r"\s*\([^)]*\)", "", raw)
+    lines = [line.strip() for line in no_parens.splitlines() if line.strip()]
+    if not lines:
+        return ""
+    if len(lines) > max_lines:
+        return " ".join(lines[:max_lines])
+    return "\n".join(lines)
+
+
+def call_gemini(contents, system_text=BASE_SYSTEM_INSTRUCTION, temperature=0.75, max_lines=3):
     payload = {
         "system_instruction": {"parts": [{"text": system_text}]},
         "contents": contents,
@@ -81,8 +93,8 @@ def call_gemini(contents, system_text=BASE_SYSTEM_INSTRUCTION, temperature=0.8):
             data = res.json()
             if "candidates" in data and data["candidates"]:
                 raw = data["candidates"][0]["content"]["parts"][0]["text"].strip()
-                lines = [line.strip() for line in raw.splitlines() if line.strip()]
-                return " ".join(lines[:6]) if len(lines) > 6 else "\n".join(lines)
+                cleaned = clean_single_reply(raw, max_lines=max_lines)
+                return cleaned or None
 
             err_msg = str(data.get("error", {}).get("message", ""))
             if any(k in err_msg.lower() for k in ("high demand", "overloaded", "unavailable")):
@@ -102,9 +114,9 @@ def call_gemini(contents, system_text=BASE_SYSTEM_INSTRUCTION, temperature=0.8):
 def ask_gemini(user_id: int, user_text: str) -> str:
     history = user_histories.setdefault(user_id, [])
     history.append({"role": "user", "parts": [{"text": user_text}]})
-    history[:] = history[-10:]
+    history[:] = history[-8:]
 
-    reply = call_gemini(history, get_system_instruction(user_id), temperature=0.85)
+    reply = call_gemini(history, get_system_instruction(user_id), temperature=0.75, max_lines=3)
     if reply:
         history.append({"role": "model", "parts": [{"text": reply}]})
         return reply
@@ -123,8 +135,6 @@ def download_photo_base64(file_id: str) -> tuple[str | None, str]:
         mime = "image/png" if file_path.lower().endswith(".png") else "image/jpeg"
         img_res = requests.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}", timeout=20)
         if img_res.status_code == 200 and img_res.content:
-            import base64
-
             return base64.b64encode(img_res.content).decode("utf-8"), mime
     except Exception:
         pass
@@ -137,11 +147,11 @@ def analyze_photo_message(user_id: int, file_id: str, caption: str, is_private: 
         return None
 
     if is_private:
-        prompt = caption if caption else "በዚህ ምስል ላይ ያለውን ነገር በግልጽና በቀላሉ አብራራ ወይም ጥያቄ ካለ መልስ ስጥ።"
+        prompt = caption if caption else "በዚህ ምስል ላይ ያለውን ነገር በአንድ አጭርና ግልጽ መልስ አብራራ ወይም መልስ ስጥ።"
     else:
         prompt = (
-            "ይህ በግሩፕ የተላከ ምስል ነው። የትምህርት ጥያቄ፣ የፈተና/የመጽሐፍ ገጽ፣ ወይም ጠቃሚ እውቀት/ትንታኔ የሚጠይቅ ነገር ከሆነ "
-            "መልሱንና አጭር ግልጽ ማብራሪያ ስጥ። ተራ meme፣ ቀልድ ወይም ትርጉም የሌለው ምስል ከሆነ SKIP ብቻ በ።"
+            "ይህ በግሩፕ የተላከ ምስል ነው። የትምህርት ጥያቄ፣ የፈተና/የመጽሐፍ ገጽ፣ ወይም ጠቃሚ እውቀት የሚጠይቅ ነገር ከሆነ "
+            "መልሱንና አንድ አጭር ማብራሪያ ብቻ ስጥ። ተራ meme፣ ቀልድ ወይም ትርጉም የሌለው ምስል ከሆነ SKIP ብቻ በ።"
             + (f"\nተጨማሪ ጽሑፍ፦ {caption}" if caption else "")
         )
 
@@ -154,7 +164,7 @@ def analyze_photo_message(user_id: int, file_id: str, caption: str, is_private: 
             ],
         }
     ]
-    ans = call_gemini(contents, get_system_instruction(user_id), temperature=0.5)
+    ans = call_gemini(contents, get_system_instruction(user_id), temperature=0.45, max_lines=4)
     if not ans:
         return None
     if not is_private and (ans.strip().upper().startswith("SKIP") or len(ans.strip()) < 4):
@@ -190,15 +200,15 @@ def is_channel_like_post(msg: dict, text: str) -> bool:
 def should_comment_on_channel_post(text: str) -> str | None:
     judge_prompt = (
         "ከዚህ በታች ያለው ከቻናል የመጣ ወይም ትኩረት የሚስብ ጽሑፍ ነው። "
-        "በዚህ ጽሑፍ ውስጥ በግልጽ የሚያስገርም ነገር፣ ጥልቅ ትንታኔ የሚፈልግ ሐሳብ፣ ወይም ግራ የሚያጋባ/አከራካሪ ነጥብ ካለ "
-        "አንድ አጭር፣ ብልህና ቀጥተኛ ትንታኔ ወይም ማብራሪያ ብቻ ጻፍ። "
-        "ምንም የሚያስገርም ወይም ግራ የሚያጋባ ነገር ከሌለ ወይም ተራ ፖስት ከሆነ ምንም ሳትጽፍ SKIP ብቻ በል።\n\n"
+        "በግልጽ የሚያስገርም ነገር፣ ጥልቅ ትንታኔ የሚፈልግ ሐሳብ፣ ወይም ግራ የሚያጋባ ነጥብ ካለ "
+        "አንድ አጭርና ቀጥተኛ ትንታኔ ብቻ ጻፍ። ካልሆነ SKIP ብቻ በ።\n\n"
         f"ጽሑፍ፦\n{text[:1500]}"
     )
     ans = call_gemini(
         [{"role": "user", "parts": [{"text": judge_prompt}]}],
-        system_text="አንተ Smart የተባልክ አስተዋይ ረዳት ነህ። አስፈላጊ ሲሆን ብቻ አጭር ትንታኔ ትሰጣለህ፤ ካልሆነ SKIP ብቻ ትላለህ።",
-        temperature=0.4,
+        system_text="አንተ Smart የተባልክ አስተዋይ ረዳት ነህ። አስፈላጊ ሲሆን ብቻ አንድ አጭር ትንታኔ ትሰጣለህ፤ ካልሆነ SKIP ብቻ ትላለህ።",
+        temperature=0.35,
+        max_lines=3,
     )
     if not ans:
         return None
@@ -244,7 +254,14 @@ def run_bot():
             ).json()
 
             for item in r.get("result", []):
-                offset = item["update_id"] + 1
+                update_id = item.get("update_id")
+                if update_id in processed_updates:
+                    continue
+                processed_updates.add(update_id)
+                if len(processed_updates) > 2000:
+                    processed_updates.clear()
+
+                offset = update_id + 1
                 msg = item.get("message") or {}
                 photos = msg.get("photo") or []
                 text = (msg.get("text") or msg.get("caption") or "").strip()
@@ -267,14 +284,14 @@ def run_bot():
                         send_reply(chat_id, message_id, photo_reply or "ምስሉን ማንበብ አልቻልኩም — ድጋሚ ሞክረው።", True)
                     elif text == "/start":
                         greeting = (
-                            "ሰላም Ayuleo! ፈጣሪዬ መሆንህን አውቃለሁ — ምን ልርዳህ?"
+                            "ሰላም Ayuleo! ምን ልርዳህ?"
                             if user_id == OWNER_USER_ID
                             else "ሰላም! እኔ Smart ነኝ — ምን ልርዳህ?"
                         )
                         send_reply(chat_id, message_id, greeting, True)
                     elif text in ("/reset", "🔄 አዲስ ንግግር"):
                         user_histories.pop(user_id, None)
-                        send_reply(chat_id, message_id, "የቀድሞ ውይይት ተጸድቷል። አዲስ እንጀምር — ምን አለ?", True)
+                        send_reply(chat_id, message_id, "የቀድሞ ውይይት ተጸድቷል። ምን አለ?", True)
                     elif text in ("/about", "ℹ️ ስለ ቦቱ"):
                         send_reply(chat_id, message_id, "እኔ Smart ነኝ — በቀጥታ ስትፈልገኝና ጥያቄ ስትጠይቀኝ የምመልስ AI ረዳት ነኝ።", True)
                     else:
